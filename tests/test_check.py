@@ -90,6 +90,36 @@ def test_accepted_missing_text(write):
 
 
 @pytest.mark.parametrize("reader", ["pandas", "polars"])
+def test_leading_zeros_of_decimal_codes(write, reader):
+    report = check(write("icd9,n\n003.1,0.5\n427.3,0.25\n"), reader)
+    assert kinds(report) == {("icd9", "leading-zeros"): 1}
+    assert list(run_fix(report)["icd9"]) == ["003.1", "427.3"]
+
+
+@pytest.mark.parametrize("reader", ["pandas", "polars"])
+def test_trailing_zeros_of_version_numbers(write, reader):
+    report = check(write("python\n3.9\n3.10\n3.11\n3.1\n"), reader)
+    assert kinds(report) == {("python", "trailing-zeros"): 1}
+    assert (report.findings[0].before, report.findings[0].after) == ("3.10", "3.1")
+    assert list(run_fix(report)["python"]) == ["3.9", "3.10", "3.11", "3.1"]
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        ["2.50", "10.00", "7.25"],  # the same number of decimals, as in prices
+        ["3", "3.50", "2.25"],
+        ["2.5", "1.75", "1.0", "20"],  # no zeros at the end, as programs write them
+        ["-2.5", "2.50"],  # codes have no minus sign
+        ["2.5", "2.50", "1e-05"],
+    ],
+)
+@pytest.mark.parametrize("reader", ["pandas", "polars"])
+def test_trailing_zeros_of_measurements_are_not_reported(write, reader, values):
+    assert check(write("\n".join(["x", *values, ""])), reader).findings == []
+
+
+@pytest.mark.parametrize("reader", ["pandas", "polars"])
 def test_exponent_codes(write, reader):
     report = check(write("part,size\n12E4,1e5\n31E7,-2.5\n"), reader)
     # "1e5" next to "-2.5" is a measurement
