@@ -73,7 +73,8 @@ pl.read_csv(
 
 | Kind | Example | Read as |
 | --- | --- | --- |
-| `leading-zeros` | `00501` | `501` |
+| `leading-zeros` | `00501`, or the ICD-9 code `003.1` | `501`, `3.1` |
+| `trailing-zeros` | the version `3.10` in a column with `3.9` | `3.1` |
 | `precision` | `9007199254740993` in a column with a blank | `9007199254740992.0` |
 | `missing` | `NA` or `None` in a text column | missing value |
 | `exponent` | the part number `12E4` | `120000.0` |
@@ -89,6 +90,9 @@ Some cases depend on what the data means:
 - `NA` in a column of numbers is taken as a missing value, and is not reported.
 - `NA` in a text column is reported. If a text does mean "missing" in your file, say so with
   `--missing "N/A"`.
+- `3.10` is reported if another value has fewer digits after the point, such as `3.9`. It
+  is not reported if all of them have the same number, as in prices, or if the column has
+  negative numbers or exponents.
 - `1e5` is taken as a measurement if the column also has decimals or negative numbers.
 
 ## In scripts and CI
@@ -111,7 +115,7 @@ print(report.fix)
 
 - It checks the default settings of the reader, plus the separator and encoding you give.
 - The first line must have the column names, and each line must have the same number of fields.
-- The whole file is read into memory. A file with 1 million rows and 5 columns took about 8
+- The whole file is read into memory. A file with 1 million rows and 5 columns took about 10
   seconds with pandas.
 - Decimals with more digits than a 64-bit float can hold are not reported.
 - It doesn't check how Excel opens a file.
