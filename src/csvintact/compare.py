@@ -12,6 +12,7 @@ from typing import Any
 from csvintact.readers import READERS, ReaderError, Table, polars_string
 
 LEADING_ZEROS = "leading-zeros"
+TRAILING_ZEROS = "trailing-zeros"
 PRECISION = "precision"
 MISSING = "missing"
 EXPONENT = "exponent"
@@ -21,6 +22,7 @@ INT_AS_FLOAT = "int-as-float"
 
 DESCRIPTIONS = {
     LEADING_ZEROS: "leading zeros removed",
+    TRAILING_ZEROS: "zeros at the end removed",
     PRECISION: "digits changed",
     MISSING: "text read as a missing value",
     EXPONENT: "code read as a number with an exponent",
@@ -30,7 +32,8 @@ DESCRIPTIONS = {
 }
 
 _INTEGER = re.compile(r"[+-]?\d+")
-_ZEROS = re.compile(r"[+-]?0\d+")
+_ZEROS = re.compile(r"[+-]?0\d+(\.\d*)?")
+_DECIMAL = re.compile(r"\d+\.(\d+)")
 _EXPONENT = re.compile(r"\d+[eE]\d+")
 _PHONE = re.compile(r"\+\d{7,}")
 
@@ -211,6 +214,7 @@ def _changes(
     # "1e5" next to "-2.5" is a measurement. In a column of "12E4" and "31E7" it is a code.
     is_measured = any("." in text or text.startswith("-") for text in present)
     is_whole = all(_INTEGER.fullmatch(text.strip()) for text in present)
+    shortest = _shortest_decimals(present)
 
     for row, (text, value) in enumerate(zip(texts, values, strict=True)):
         if value is None:
@@ -221,10 +225,10 @@ def _changes(
                 yield TEXT, row
         elif isinstance(value, (int, float)) and not isinstance(value, bool):
             text = text.strip()
-            if _INTEGER.fullmatch(text):
-                if _ZEROS.fullmatch(text):
-                    yield LEADING_ZEROS, row
-                elif _PHONE.fullmatch(text):
+            if _ZEROS.fullmatch(text):
+                yield LEADING_ZEROS, row
+            elif _INTEGER.fullmatch(text):
+                if _PHONE.fullmatch(text):
                     yield PLUS_SIGN, row
                 elif int(text) != value:
                     yield PRECISION, row
@@ -232,6 +236,26 @@ def _changes(
                     yield INT_AS_FLOAT, row
             elif _EXPONENT.fullmatch(text) and not is_measured:
                 yield EXPONENT, row
+            elif shortest and text.endswith("0") and len(text.partition(".")[2]) > shortest:
+                yield TRAILING_ZEROS, row
+
+
+def _shortest_decimals(texts: list[str]) -> int:
+    """Return the fewest decimals in a column of codes such as "3.9" and "3.10", or 0.
+
+    Prices have the same number of decimals in each row ("2.50"), and numbers written by
+    a program have no zeros at the end ("2.5"). A column that fits neither can hold
+    codes, where "3.1" and "3.10" are different.
+    """
+    shortest = 0
+    for text in texts:
+        text = text.strip()
+        if match := _DECIMAL.fullmatch(text):
+            decimals = len(match[1])
+            shortest = min(shortest, decimals) if shortest else decimals
+        elif not _INTEGER.fullmatch(text) or text.startswith("-"):
+            return 0  # negative numbers and exponents are measurements
+    return shortest
 
 
 def _pandas_arguments(
