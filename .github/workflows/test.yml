@@ -20,7 +20,7 @@ jobs:
         include:
           - os: ubuntu-latest
             python: "3.10"
-            dependencies: '"pandas==2.0.*" "numpy<2" "polars==1.0.*"'
+            dependencies: '"pandas==2.0.*" "numpy<2" "polars==1.0.*" "duckdb==1.2.*"'
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
