@@ -1,5 +1,6 @@
 import json
 
+import duckdb
 import pandas as pd
 import polars as pl
 import pytest
@@ -24,7 +25,7 @@ def kinds(report):
 
 def run_fix(report):
     """Run the suggested call as a user would after pasting it."""
-    return eval(report.fix, {"pd": pd, "pl": pl})
+    return eval(report.fix, {"pd": pd, "pl": pl, "duckdb": duckdb})
 
 
 @pytest.mark.parametrize("reader", ["pandas", "polars"])
@@ -140,6 +141,67 @@ def test_whole_numbers_with_a_blank_are_a_note(write):
     assert run_fix(report)["orders"].dtype == "Int64"
 
 
+def test_duckdb_codes(write):
+    path = write("zip,python,part\n00501,3.9,12E4\n75500,3.10,31E7\n")
+    report = check(path, "duckdb")
+    # DuckDB keeps the zip codes
+    assert kinds(report) == {("python", "trailing-zeros"): 1, ("part", "exponent"): 2}
+    assert run_fix(report).fetchall() == [("00501", "3.9", "12E4"), ("75500", "3.10", "31E7")]
+
+
+def test_duckdb_rounds_values_after_its_sample(write):
+    # DuckDB takes the type from the first 20,480 rows
+    path = write("x,n\n" + "5,1\n" * 30_000 + "3.7,1\n4.0,1\n007,1\n")
+    report = check(path, "duckdb")
+    assert kinds(report) == {("x", "rounded"): 1, ("x", "leading-zeros"): 1}
+    rounded = report.findings[0]
+    assert (rounded.line, rounded.before, rounded.after) == (30_002, "3.7", "4")
+    values = [row[0] for row in run_fix(report).fetchall()]
+    assert values[-3:] == ["3.7", "4.0", "007"]
+
+
+@pytest.mark.parametrize(
+    "dates, count",
+    [
+        (["03/04/2024", "05/05/2024", ""], 1),  # 3 April or 4 March
+        (["03/04/2024 10:00:00", "05/06/2024 11:00:00"], 2),
+        (["11-02-03"], 1),  # the year can be first or last
+        (["03/04/2024", "25/04/2024"], 0),  # the day is first
+        (["03/04/2024", "04/25/2024"], 0),  # the month is first
+        (["2024-03-04", "2024-05-06"], 0),
+    ],
+)
+def test_duckdb_guesses_the_order_of_dates(write, dates, count):
+    report = check(write("\n".join(["d,n", *(f"{day},1" for day in dates), ""])), "duckdb")
+    assert kinds(report) == ({("d", "date-order"): count} if count else {})
+    if count:
+        assert [row[0] or "" for row in run_fix(report).fetchall()] == dates
+
+
+@pytest.mark.parametrize(
+    "values, count",
+    [(["F", "F"], 2), (["NO", ""], 1), (["yes", "no"], 0), (["true", "true"], 0)],
+)
+def test_duckdb_reads_codes_as_booleans(write, values, count):
+    report = check(write("\n".join(["c,n", *(f"{value},1" for value in values), ""])), "duckdb")
+    assert kinds(report) == ({("c", "boolean"): count} if count else {})
+
+
+@pytest.mark.parametrize("text", ["a\n1\n\n2\n", "a,b\n1,2\n\n3,4\n", "a,b\n"])
+def test_duckdb_blank_lines(write, text):
+    assert check(write(text), "duckdb").findings == []
+
+
+def test_duckdb_times_with_a_time_zone(write):
+    path = write('"t ""x""",n\n2024-01-02T03:04:05+05:00,1\n,2\n')
+    assert check(path, "duckdb").findings == []
+
+
+def test_duckdb_header_taken_for_data(write):
+    with pytest.raises(CheckError, match="Add header=True"):
+        check(write("2023,2024\n1,2\n"), "duckdb")
+
+
 def test_column_with_mixed_types(write):
     # pandas reads large files in parts, so the same text can become 7 and "007"
     path = write("a\n" + "007\n" * 600_000 + "abc\n")
@@ -159,6 +221,15 @@ def test_separator_and_encoding(write):
     frame = run_fix(report)
     assert frame["cap"].tolist() == ["00118"]
     assert frame["città"].tolist() == ["Forlì"]
+
+
+def test_duckdb_separator_and_encoding(write):
+    path = write("città;v\nForlì;3.9\nRoma;3.10\n")
+    report = check(path, "duckdb", sep=";")
+    assert kinds(report) == {("v", "trailing-zeros"): 1}
+    assert run_fix(report).fetchall() == [("Forlì", "3.9"), ("Roma", "3.10")]
+    with pytest.raises(CheckError, match="only reads UTF-8"):
+        check(path, "duckdb", encoding="latin-1")
 
 
 @pytest.mark.parametrize("reader", ["pandas", "polars"])
