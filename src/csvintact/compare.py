@@ -6,6 +6,8 @@ import csv
 import re
 from collections.abc import Iterable
 from dataclasses import asdict, dataclass, field
+from datetime import date
+from decimal import Decimal
 from os import PathLike, fspath
 from typing import Any
 
@@ -17,6 +19,9 @@ PRECISION = "precision"
 MISSING = "missing"
 EXPONENT = "exponent"
 PLUS_SIGN = "plus-sign"
+ROUNDED = "rounded"
+DATE_ORDER = "date-order"
+BOOLEAN = "boolean"
 TEXT = "text"
 INT_AS_FLOAT = "int-as-float"
 
@@ -27,6 +32,9 @@ DESCRIPTIONS = {
     MISSING: "text read as a missing value",
     EXPONENT: "code read as a number with an exponent",
     PLUS_SIGN: "plus sign removed",
+    ROUNDED: "decimals rounded",
+    DATE_ORDER: "order of day, month and year guessed",
+    BOOLEAN: "code read as true or false",
     TEXT: "text changed",
     INT_AS_FLOAT: "whole numbers read as decimals",
 }
@@ -36,6 +44,13 @@ _ZEROS = re.compile(r"[+-]?0\d+(\.\d*)?")
 _DECIMAL = re.compile(r"\d+\.(\d+)")
 _EXPONENT = re.compile(r"\d+[eE]\d+")
 _PHONE = re.compile(r"\+\d{7,}")
+_NUMBER = re.compile(r"[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?")
+_DATE = re.compile(r"(\d{1,4})[-/. ](\d{1,2})[-/. ](\d{1,4})(?!\d)")
+
+# Where the year, the month and the day are in a date
+_DATE_ORDERS = [(0, 1, 2), (2, 1, 0), (2, 0, 1)]
+# DuckDB reads these as true or false, but "F" can be a sex and "NO" is Norway
+_BOOLEAN_CODES = {"t", "f", "no"}
 
 
 class CheckError(Exception):
@@ -117,14 +132,13 @@ def check(
         raise CheckError(f"unknown reader {reader!r}, use one of: {', '.join(READERS)}")
     path = fspath(path)
     accepted = set(missing)
-    source = _read_source(path, sep, encoding, keep_blank_lines=reader == "polars")
+    source = _read_source(path, sep, encoding, reader)
     table = _read_table(reader, path, sep, encoding, {}, source)
 
     report = Report(path, reader, table.library, len(source.lines))
     report.findings = _compare(source, table, accepted)
     if report.findings:
-        make_arguments = _pandas_arguments if reader == "pandas" else _polars_arguments
-        extra = make_arguments(source, table, report.findings, accepted)
+        extra = _ARGUMENTS[reader](source, table, report.findings, accepted)
         # Only suggest a call that was tried on this file and that works
         try:
             fixed = _read_table(reader, path, sep, encoding, extra, source)
@@ -142,7 +156,7 @@ def check(
     return report
 
 
-def _read_source(path: str, sep: str, encoding: str, keep_blank_lines: bool) -> _Source:
+def _read_source(path: str, sep: str, encoding: str, reader: str) -> _Source:
     if encoding.lower().replace("_", "-") in ("utf-8", "utf8"):
         encoding = "utf-8-sig"  # the same, but skips a byte order mark
     rows: list[list[str]] = []
@@ -153,6 +167,9 @@ def _read_source(path: str, sep: str, encoding: str, keep_blank_lines: bool) -> 
             header = next(rows_in_file, None)
             if not header:
                 raise CheckError("the first line of the file must have the column names")
+            # A blank line is a row with missing values for Polars. For DuckDB, it is one
+            # only if the file has a single column.
+            keep_blank_lines = reader == "polars" or (reader == "duckdb" and len(header) == 1)
             line = rows_in_file.line_num + 1
             for row in rows_in_file:
                 start, line = line, rows_in_file.line_num + 1
@@ -180,6 +197,11 @@ def _read_table(
     except ReaderError as error:
         raise CheckError(str(error)) from error
     rows = len(table.columns[0]) if table.columns else 0
+    if reader == "duckdb" and rows == len(source.lines) + 1:
+        raise CheckError(
+            f"{table.library} takes the line with the column names for data. "
+            "Add header=True to your read_csv call"
+        )
     if len(table.columns) != len(source.columns) or rows != len(source.lines):
         raise CheckError(
             f"{table.library} found {rows} rows and {len(table.columns)} columns, but the "
@@ -215,6 +237,11 @@ def _changes(
     is_measured = any("." in text or text.startswith("-") for text in present)
     is_whole = all(_INTEGER.fullmatch(text.strip()) for text in present)
     shortest = _shortest_decimals(present)
+    words = {text.lower() for text in present}
+    is_code = len(words) == 1 and words <= _BOOLEAN_CODES
+    if any(isinstance(value, date) for value in values):
+        for row in _ambiguous_dates(texts):
+            yield DATE_ORDER, row
 
     for row, (text, value) in enumerate(zip(texts, values, strict=True)):
         if value is None:
@@ -223,7 +250,10 @@ def _changes(
         elif isinstance(value, str):
             if value != text:
                 yield TEXT, row
-        elif isinstance(value, (int, float)) and not isinstance(value, bool):
+        elif isinstance(value, bool):
+            if is_code:
+                yield BOOLEAN, row
+        elif isinstance(value, (int, float)):
             text = text.strip()
             if _ZEROS.fullmatch(text):
                 yield LEADING_ZEROS, row
@@ -236,6 +266,8 @@ def _changes(
                     yield INT_AS_FLOAT, row
             elif _EXPONENT.fullmatch(text) and not is_measured:
                 yield EXPONENT, row
+            elif isinstance(value, int) and _NUMBER.fullmatch(text) and Decimal(text) != value:
+                yield ROUNDED, row
             elif shortest and text.endswith("0") and len(text.partition(".")[2]) > shortest:
                 yield TRAILING_ZEROS, row
 
@@ -256,6 +288,35 @@ def _shortest_decimals(texts: list[str]) -> int:
         elif not _INTEGER.fullmatch(text) or text.startswith("-"):
             return 0  # negative numbers and exponents are measurements
     return shortest
+
+
+def _ambiguous_dates(texts: list[str]) -> Iterable[int]:
+    """Yield the rows with a date that is another day in another order.
+
+    An order is only possible if it fits the whole column: one "25/04/2024" is enough to
+    know that the day comes first.
+    """
+    dates = [(row, text) for row, text in enumerate(texts) if text]
+    orders = [
+        order for order in _DATE_ORDERS if all(_read_date(text, order) for _, text in dates)
+    ]
+    if len(orders) > 1:
+        for row, text in dates:
+            if len({_read_date(text, order) for order in orders}) > 1:
+                yield row
+
+
+def _read_date(text: str, order: tuple[int, int, int]) -> date | None:
+    match = _DATE.match(text.strip())
+    if not match:
+        return None
+    year, month, day = (match.group(position + 1) for position in order)
+    if len(year) not in (2, 4) or len(day) > 2:
+        return None
+    try:
+        return date(int(year) + (2000 if len(year) == 2 else 0), int(month), int(day))
+    except ValueError:
+        return None
 
 
 def _pandas_arguments(
@@ -292,13 +353,26 @@ def _polars_arguments(
     return {"schema_overrides": {finding.column: polars_string() for finding in findings}}
 
 
+def _duckdb_arguments(
+    source: _Source, table: Table, findings: list[Finding], accepted: set[str]
+) -> dict[str, Any]:
+    return {"dtype": {finding.column: "VARCHAR" for finding in findings}}
+
+
+_ARGUMENTS = {
+    "pandas": _pandas_arguments,
+    "polars": _polars_arguments,
+    "duckdb": _duckdb_arguments,
+}
+_MODULES = {"pandas": "pd", "polars": "pl", "duckdb": "duckdb"}
+
+
 def _format_call(reader: str, path: str, sep: str, encoding: str, extra: dict[str, Any]) -> str:
     arguments = dict(extra)
     if encoding != "utf-8":
         arguments = {"encoding": encoding, **arguments}
     if sep != ",":
-        arguments = {"sep" if reader == "pandas" else "separator": sep, **arguments}
-    module = "pd" if reader == "pandas" else "pl"
-    lines = [f"{module}.read_csv(", f"    {path!r},"]
+        arguments = {"separator" if reader == "polars" else "sep": sep, **arguments}
+    lines = [f"{_MODULES[reader]}.read_csv(", f"    {path!r},"]
     lines += [f"    {name}={value!r}," for name, value in arguments.items()]
     return "\n".join([*lines, ")"])

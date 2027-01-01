@@ -80,6 +80,34 @@ def read_polars(path: str, sep: str, encoding: str, extra: dict[str, Any]) -> Ta
     return Table(frame.columns, columns, f"Polars {pl.__version__}")
 
 
+def read_duckdb(path: str, sep: str, encoding: str, extra: dict[str, Any]) -> Table:
+    try:
+        import duckdb
+    except ImportError as error:
+        raise ReaderError("DuckDB is not installed") from error
+    if encoding.lower().replace("_", "-") not in ("utf-8", "utf8", "utf-8-sig"):
+        raise ReaderError("duckdb.read_csv only reads UTF-8 files")
+    try:
+        with duckdb.connect() as connection:
+            relation = connection.read_csv(path, sep=sep, **extra)
+            names = relation.columns
+            # Older versions need another package to return these as Python values
+            selected = [
+                f"epoch_us({quoted})" if str(kind) == "TIMESTAMP WITH TIME ZONE" else quoted
+                for quoted, kind in zip(map(_quote, names), relation.types, strict=True)
+            ]
+            rows = relation.project(", ".join(selected)).fetchall()
+    except Exception as error:
+        message = str(error).strip().splitlines()[0]
+        raise ReaderError(f"DuckDB could not read the file: {message}") from error
+    columns = [list(column) for column in zip(*rows, strict=True)] or [[] for _ in names]
+    return Table(names, columns, f"DuckDB {duckdb.__version__}")
+
+
+def _quote(name: str) -> str:
+    return '"' + name.replace('"', '""') + '"'
+
+
 def polars_string() -> Code:
     import polars as pl
 
@@ -89,4 +117,5 @@ def polars_string() -> Code:
 READERS: dict[str, Callable[[str, str, str, dict[str, Any]], Table]] = {
     "pandas": read_pandas,
     "polars": read_polars,
+    "duckdb": read_duckdb,
 }

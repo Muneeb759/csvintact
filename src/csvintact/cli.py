@@ -15,8 +15,8 @@ from csvintact.readers import READERS
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="csvintact",
-        description="Find the values that pandas or Polars silently change when they "
-        "read a CSV file.",
+        description="Find the values that pandas, Polars or DuckDB silently change "
+        "when they read a CSV file.",
         epilog="Exit code: 0 if nothing is lost, 1 if values are lost, "
         "2 if a file could not be checked.",
     )
