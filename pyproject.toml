@@ -5,13 +5,13 @@ build-backend = "hatchling.build"
 [project]
 name = "csvintact"
 version = "0.1.0"
-description = "Find the values that pandas or Polars silently change when they read your CSV file"
+description = "Find the values that pandas, Polars or DuckDB silently change when they read your CSV file"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
 authors = [{ name = "Muhammad Muneeb", email = "muneebameer2004@gmail.com" }]
 requires-python = ">=3.10"
-keywords = ["csv", "pandas", "polars", "data-quality", "leading-zeros"]
+keywords = ["csv", "pandas", "polars", "duckdb", "data-quality", "leading-zeros"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Environment :: Console",
@@ -25,7 +25,8 @@ dependencies = []
 [project.optional-dependencies]
 pandas = ["pandas>=2.0"]
 polars = ["polars>=1.0"]
-dev = ["pandas>=2.0", "polars>=1.0", "pytest", "ruff"]
+duckdb = ["duckdb>=1.2"]
+dev = ["pandas>=2.0", "polars>=1.0", "duckdb>=1.2", "pytest", "ruff"]
 
 [project.scripts]
 csvintact = "csvintact.cli:main"
